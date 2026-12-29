@@ -68,10 +68,21 @@ jobs:
         if: matrix.goos == 'windows'
         shell: pwsh
         run: |
-          cargo build --release --manifest-path nexus-gui/Cargo.toml
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error title=cargo-build::cargo build failed with exit code $LASTEXITCODE"
-            exit $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            throw "cargo not found in PATH"
+          }
+          $out = & cargo build --release --manifest-path nexus-gui/Cargo.toml 2>&1
+          $rc = $LASTEXITCODE
+          $out | Set-Content cargo-build.log
+          if ($rc -ne 0) {
+            $tail = ($out | Select-Object -Last 30) -join "`n"
+            Write-Host "::error title=cargo-build::$(($out | Select-Object -Last 5) -join ' | ')"
+            "### Cargo build failed`n```````n$tail`n```````n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            exit $rc
           }
           New-Item -ItemType Directory -Force dist/pkg | Out-Null
           Copy-Item "nexus-gui/target/release/nexus-tailscale-gui.exe" dist/pkg/
