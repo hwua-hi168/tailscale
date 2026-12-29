@@ -60,3 +60,5 @@ client/web/build/assets
 /.stfolder
 fbstatus
 gafpush
+
+nexus-gui/target/

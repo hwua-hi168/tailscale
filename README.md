@@ -19,6 +19,7 @@ Private WireGuard® networks made easy
   - Windows x64：https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-windows-amd64.zip
   - SHA256：https://github.com/hwua-hi168/tailscale/releases/latest/download/SHA256SUMS
 - **默认控制服务器**：`https://headscale.hi168.com`
+- **图形客户端**：Release 压缩包内包含 `nexus-tailscale-gui`（Rust 桌面封装），可直接填写接入密钥或拖入网页导出的 `nexus-tailscale.json`，点击「连接」即可，无需命令行。
 - **配置方式**：`tailscaled` 自动加载 `/etc/nexus/tailscale.json`（或 `NEXUS_TAILSCALE_CONFIG`、`/etc/tailscale/config.hujson`、`/etc/tailscale/config.json`）；支持服务端下发的 preauth key、Hostname、AdvertiseTags、AdvertiseRoutes 等，用户无需手动执行 `tailscale up --login-server ... --auth-key ...`。
 - **自动构建**：推送 `v*` tag 或手动触发 `.github/workflows/nexus-release.yml`，自动编译 Linux/macOS/Windows 客户端并上传到 GitHub Releases；`.github/workflows/nexus-pages.yml` 自动部署下载页到 GitHub Pages。
 - **许可**：遵循上游 Tailscale 的 BSD-3-Clause 许可证；Tailscale 名称和商标归其各自权利人所有。

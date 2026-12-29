@@ -39,6 +39,10 @@ No `--config` flag is required. Example `/etc/nexus/tailscale.json`:
 `tailscaled` registers the node automatically using the preauth key and the server-managed config cannot be
 overridden by `tailscale set` (`Locked: true`).
 
+## GUI (Rust wrapper)
+
+Release archives include `nexus-tailscale-gui`, a Rust desktop wrapper around the bundled `tailscale`/`tailscaled` binaries. Users can paste the auth key or drop the `nexus-tailscale.json` config exported by the cloud console and click Connect; no terminal commands are required. Source is in `nexus-gui/`.
+
 ## Build
 
     go build ./cmd/tailscaled
