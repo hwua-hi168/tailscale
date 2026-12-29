@@ -85,7 +85,16 @@ jobs:
             exit $rc
           }
           New-Item -ItemType Directory -Force dist/pkg | Out-Null
-          Copy-Item "nexus-gui/target/release/nexus-tailscale-gui.exe" dist/pkg/
+          $bin = "nexus-gui/target/release/nexus-tailscale-gui.exe"
+          if (-not (Test-Path $bin)) {
+            Write-Host "::error title=gui-missing::$bin not found; release dir: $((Get-ChildItem nexus-gui/target/release -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', ')"
+            exit 1
+          }
+          Copy-Item $bin dist/pkg/ -Force
+          if (-not (Test-Path "dist/pkg/nexus-tailscale-gui.exe")) {
+            Write-Host "::error title=gui-copy-failed::failed to copy $bin to dist/pkg"
+            exit 1
+          }
       - name: Build binaries
         shell: bash
         env:
