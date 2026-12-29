@@ -56,33 +56,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build Rust GUI wrapper
+      - name: Build Rust GUI wrapper (non-Windows)
+        if: matrix.goos != 'windows'
         shell: bash
         run: |
           set -euo pipefail
-          echo "which cargo: $(command -v cargo || true)"
-          if ! cargo build --release --manifest-path nexus-gui/Cargo.toml > cargo-build.log 2>&1; then
-            {
-              echo "### Rust GUI build failed"
-              echo '```'
-              tail -80 cargo-build.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            cat cargo-build.log
-            exit 1
-          fi
+          cargo build --release --manifest-path nexus-gui/Cargo.toml
           mkdir -p dist/pkg
-          BIN="nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}"
-          if [ ! -f "$BIN" ]; then
-            {
-              echo "### GUI binary missing: $BIN"
-              echo '```'
-              find nexus-gui/target/release -maxdepth 1 -type f 2>/dev/null || true
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          cp "$BIN" dist/pkg/
+          cp "nexus-gui/target/release/nexus-tailscale-gui" dist/pkg/
+      - name: Build Rust GUI wrapper (Windows)
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path nexus-gui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error title=cargo-build::cargo build failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+          New-Item -ItemType Directory -Force dist/pkg | Out-Null
+          Copy-Item "nexus-gui/target/release/nexus-tailscale-gui.exe" dist/pkg/
       - name: Build binaries
         shell: bash
         env:
