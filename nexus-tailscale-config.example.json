@@ -1,0 +1,12 @@
+{
+  "version": "alpha0",
+  "ServerURL": "https://headscale.hi168.com",
+  "AuthKey": "file:/etc/nexus/tailscale.authkey",
+  "Enabled": true,
+  "Locked": true,
+  "Hostname": "node-001",
+  "AcceptDNS": true,
+  "AcceptRoutes": true,
+  "AdvertiseTags": ["tag:ns-6"],
+  "AdvertiseRoutes": []
+}

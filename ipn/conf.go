@@ -33,6 +33,7 @@ type ConfigVAlpha struct {
 	AllowLANWhileUsingExitNode opt.Bool `json:"allowLANWhileUsingExitNode,omitempty"`
 
 	AdvertiseRoutes   []netip.Prefix `json:",omitempty"`
+	AdvertiseTags     []string       `json:",omitempty"`
 	AdvertiseExitNode opt.Bool       `json:",omitzero"`
 	DisableSNAT       opt.Bool       `json:",omitzero"`
 
@@ -126,6 +127,10 @@ func (c *ConfigVAlpha) ToPrefs() (MaskedPrefs, error) {
 		}
 		mp.AdvertiseRoutes = c.AdvertiseRoutes
 		mp.AdvertiseRoutesSet = true
+	}
+	if c.AdvertiseTags != nil {
+		mp.AdvertiseTags = append([]string(nil), c.AdvertiseTags...)
+		mp.AdvertiseTagsSet = true
 	}
 	if c.AdvertiseExitNode.EqualBool(true) {
 		if mp.AdvertiseRoutesSet {

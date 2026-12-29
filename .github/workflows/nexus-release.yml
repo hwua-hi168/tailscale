@@ -1,0 +1,121 @@
+name: Nexus self-hosted release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (created if it does not exist), e.g. v1.107.0-nexus.1"
+        required: true
+        default: "v1.107.0-nexus.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build binaries
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pkg
+          ./build_dist.sh -o "dist/pkg/tailscaled${{ matrix.ext }}" ./cmd/tailscaled
+          ./build_dist.sh -o "dist/pkg/tailscale${{ matrix.ext }}" ./cmd/tailscale
+          cp LICENSE dist/pkg/LICENSE
+          cp nexus-tailscale-config.example.json dist/pkg/
+          cp docs/nexus/selfhosted.md dist/pkg/README-NEXUS.md
+          cat > dist/pkg/INSTALL.txt <<'EOF'
+          Nexus self-hosted Tailscale client (Tailscale fork)
+          Upstream / open-source repository: https://github.com/hwua-hi168/tailscale
+
+          1. Install tailscaled and tailscale into PATH (or run tailscaled as a service).
+          2. Put the server-managed config at /etc/nexus/tailscale.json (or /etc/tailscale/config.hujson):
+             see nexus-tailscale-config.example.json and README-NEXUS.md
+          3. Start tailscaled. With Enabled=true and AuthKey in the config, the node
+             registers automatically against https://headscale.hi168.com.
+          EOF
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/pkg
+          base="nexus-tailscale-${{ matrix.goos }}-${{ matrix.goarch }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            zip -r "../${base}.zip" .
+          else
+            tar -czf "../${base}.tar.gz" .
+          fi
+          cd ..
+          ls -lh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-tailscale-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            dist/nexus-tailscale-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum nexus-tailscale-*.tar.gz nexus-tailscale-*.zip > SHA256SUMS
+          ls -lh
+      - name: Create / update release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          name: Nexus self-hosted client ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            dist/nexus-tailscale-*
+            dist/SHA256SUMS

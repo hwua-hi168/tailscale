@@ -272,6 +272,21 @@ store state on filesystem.`)
 			log.Fatalf("tailscaled does not take non-flag arguments: %q", flag.Args())
 		}
 	}
+	// Nexus fork: support server-managed zero-touch config without requiring
+	// the --config flag. The first existing file wins.
+	if args.confFile == "" {
+		candidates := []string{os.Getenv("NEXUS_TAILSCALE_CONFIG"), "/etc/nexus/tailscale.json", "/etc/tailscale/config.hujson", "/etc/tailscale/config.json"}
+		for _, p := range candidates {
+			if p == "" {
+				continue
+			}
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				args.confFile = p
+				log.Printf("using default Nexus config file %s", p)
+				break
+			}
+		}
+	}
 
 	if f, ok := feature.HookLogSink.GetOk(); ok {
 		f() // redirects the default logger (e.g. to syslog) if requested by flags

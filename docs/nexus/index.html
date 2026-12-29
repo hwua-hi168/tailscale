@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexus Self-hosted Tailscale 客户端下载</title>
+<style>
+:root{--bg:#0b1020;--card:#141b33;--text:#e8ecff;--muted:#9aa6c8;--accent:#6ea8fe;--ok:#34d399;--border:#263150}
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(160deg,#080c18,#111a35 55%,#0b1020);color:var(--text);font:15px/1.65 system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:940px;margin:0 auto;padding:48px 20px 64px}
+h1{font-size:30px;margin:0 0 8px;letter-spacing:.2px}.sub{color:var(--muted);margin:0 0 28px}
+.card{background:rgba(20,27,51,.88);border:1px solid var(--border);border-radius:14px;padding:22px 24px;margin:16px 0;box-shadow:0 12px 34px rgba(0,0,0,.25)}
+h2{font-size:18px;margin:0 0 12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+a.btn{display:block;text-decoration:none;color:var(--text);border:1px solid var(--border);background:#182446;border-radius:10px;padding:12px 14px;transition:.15s}
+a.btn:hover{border-color:var(--accent);background:#1d2d59;transform:translateY(-1px)}a.btn b{display:block;font-size:15px}a.btn span{color:var(--muted);font-size:12px}
+a{color:var(--accent)}code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}pre{background:#0a1022;border:1px solid var(--border);border-radius:10px;padding:14px;overflow:auto;font-size:12.5px}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;background:rgba(52,211,153,.12);color:var(--ok);border:1px solid rgba(52,211,153,.35);font-size:12px}
+.muted{color:var(--muted)}ul{padding-left:20px}li{margin:4px 0}.footer{margin-top:24px;color:var(--muted);font-size:12.5px}
+</style>
+</head>
+<body><main>
+<h1>Nexus Self-hosted Tailscale 客户端</h1>
+<p class="sub">基于开源 Tailscale 客户端的自建 Headscale 分支 · <span class="badge">开源</span></p>
+
+<div class="card">
+<h2>下载客户端</h2>
+<p class="muted">文件发布在 GitHub Releases，下载链接始终指向最新版本。</p>
+<div class="grid">
+<a class="btn" href="https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-linux-amd64.tar.gz"><b>Linux x86_64</b><span>tar.gz · tailscale + tailscaled</span></a>
+<a class="btn" href="https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-linux-arm64.tar.gz"><b>Linux ARM64</b><span>tar.gz · 服务器/ARM 设备</span></a>
+<a class="btn" href="https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-darwin-amd64.tar.gz"><b>macOS Intel</b><span>tar.gz · CLI 二进制</span></a>
+<a class="btn" href="https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-darwin-arm64.tar.gz"><b>macOS Apple Silicon</b><span>tar.gz · M1/M2/M3/M4</span></a>
+<a class="btn" href="https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-windows-amd64.zip"><b>Windows x64</b><span>zip · tailscale.exe + tailscaled.exe</span></a>
+<a class="btn" href="https://github.com/hwua-hi168/tailscale/releases/latest"><b>全部版本 / Release 页面</b><span>查看更新日志和历史版本</span></a>
+</div>
+<p class="muted" style="margin-top:12px">校验和：<a href="https://github.com/hwua-hi168/tailscale/releases/latest/download/SHA256SUMS">SHA256SUMS</a></p>
+</div>
+
+<div class="card">
+<h2>这个 fork 是什么</h2>
+<ul>
+<li>默认控制服务器指向自建 Headscale：<code>https://headscale.hi168.com</code>，无需连接 Tailscale 官方 SaaS 控制面。</li>
+<li><code>tailscaled</code> 启动时自动加载服务器下发的配置（零配置接入），支持预授权 key、节点名、ACL tags、路由等。</li>
+<li>仍使用 Tailscale 开源客户端成熟的 WireGuard 数据面、STUN/DERP NAT 穿透与 P2P 打洞能力。</li>
+<li>本仓库为开源项目，遵循上游 BSD-3-Clause 许可证；上游项目：<a href="https://github.com/tailscale/tailscale">tailscale/tailscale</a>。</li>
+</ul>
+</div>
+
+<div class="card">
+<h2>服务器下发配置示例</h2>
+<p class="muted">放置到 <code>/etc/nexus/tailscale.json</code>（或 <code>/etc/tailscale/config.hujson</code>）：</p>
+<pre>{
+  "version": "alpha0",
+  "ServerURL": "https://headscale.hi168.com",
+  "AuthKey": "file:/etc/nexus/tailscale.authkey",
+  "Enabled": true,
+  "Locked": true,
+  "Hostname": "node-001",
+  "AcceptDNS": true,
+  "AcceptRoutes": true,
+  "AdvertiseTags": ["tag:ns-6"],
+  "AdvertiseRoutes": []
+}</pre>
+<p class="muted"><code>AuthKey</code> 也可以是 Headscale 生成的 preauth key 字符串。配置支持自动加载，无需手动执行 <code>tailscale up</code> 参数。</p>
+</div>
+
+<div class="card">
+<h2>开源地址与许可</h2>
+<p>本 fork 源代码：<a href="https://github.com/hwua-hi168/tailscale">https://github.com/hwua-hi168/tailscale</a></p>
+<p class="muted">上游 Tailscale 为 BSD-3-Clause 开源项目；Tailscale 名称与商标归其各自权利人所有。本页面发布的是基于开源代码的自建服务适配版本。</p>
+</div>
+<p class="footer">Nexus Self-hosted Tailscale client · 自动构建：GitHub Actions</p>
+</main></body></html>
