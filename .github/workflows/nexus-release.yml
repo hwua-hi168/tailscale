@@ -60,7 +60,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path nexus-gui/Cargo.toml
+          if ! cargo build --release --manifest-path nexus-gui/Cargo.toml > cargo-build.log 2>&1; then
+            tail -60 cargo-build.log | sed 's/^/::error::/'
+            cat cargo-build.log
+            exit 1
+          fi
           mkdir -p dist/pkg
           cp "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}" dist/pkg/
       - name: Build binaries
