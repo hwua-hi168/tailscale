@@ -12,6 +12,12 @@ Private WireGuard® networks made easy
 - **开源仓库**：https://github.com/hwua-hi168/tailscale
 - **客户端下载页**：https://hwua-hi168.github.io/tailscale/ （GitHub Pages，需在仓库 Settings → Pages 启用）
 - **GitHub Releases 下载**：https://github.com/hwua-hi168/tailscale/releases/latest
+  - Linux x64：https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-linux-amd64.tar.gz
+  - Linux ARM64：https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-linux-arm64.tar.gz
+  - macOS Intel：https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-darwin-amd64.tar.gz
+  - macOS Apple Silicon：https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-darwin-arm64.tar.gz
+  - Windows x64：https://github.com/hwua-hi168/tailscale/releases/latest/download/nexus-tailscale-windows-amd64.zip
+  - SHA256：https://github.com/hwua-hi168/tailscale/releases/latest/download/SHA256SUMS
 - **默认控制服务器**：`https://headscale.hi168.com`
 - **配置方式**：`tailscaled` 自动加载 `/etc/nexus/tailscale.json`（或 `NEXUS_TAILSCALE_CONFIG`、`/etc/tailscale/config.hujson`、`/etc/tailscale/config.json`）；支持服务端下发的 preauth key、Hostname、AdvertiseTags、AdvertiseRoutes 等，用户无需手动执行 `tailscale up --login-server ... --auth-key ...`。
 - **自动构建**：推送 `v*` tag 或手动触发 `.github/workflows/nexus-release.yml`，自动编译 Linux/macOS/Windows 客户端并上传到 GitHub Releases；`.github/workflows/nexus-pages.yml` 自动部署下载页到 GitHub Pages。
