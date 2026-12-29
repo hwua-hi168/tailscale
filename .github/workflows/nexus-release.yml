@@ -17,29 +17,34 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - goos: linux
             goarch: amd64
+            runner: ubuntu-latest
             ext: ""
             archive: tar.gz
           - goos: linux
             goarch: arm64
+            runner: ubuntu-24.04-arm
             ext: ""
             archive: tar.gz
           - goos: darwin
             goarch: amd64
+            runner: macos-15-intel
             ext: ""
             archive: tar.gz
           - goos: darwin
             goarch: arm64
+            runner: macos-latest
             ext: ""
             archive: tar.gz
           - goos: windows
             goarch: amd64
+            runner: windows-latest
             ext: ".exe"
             archive: zip
     steps:
@@ -56,53 +61,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build Rust GUI wrapper (non-Windows)
-        if: matrix.goos != 'windows'
+      - name: Build Rust GUI wrapper
         shell: bash
         run: |
           set -euo pipefail
           cargo build --release --manifest-path nexus-gui/Cargo.toml
           mkdir -p dist/pkg
-          cp "nexus-gui/target/release/nexus-tailscale-gui" dist/pkg/
-      - name: Build Rust GUI wrapper (Windows)
-        if: matrix.goos == 'windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-          }
-          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-            throw "cargo not found in PATH"
-          }
-          $out = & cargo build --release --manifest-path nexus-gui/Cargo.toml 2>&1
-          $rc = $LASTEXITCODE
-          $out | Set-Content cargo-build.log
-          if ($rc -ne 0) {
-            $tail = ($out | Select-Object -Last 30) -join "`n"
-            Write-Host "::error title=cargo-build::$(($out | Select-Object -Last 5) -join ' | ')"
-            "### Cargo build failed`n```````n$tail`n```````n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            exit $rc
-          }
-          New-Item -ItemType Directory -Force dist/pkg | Out-Null
-          $bin = Join-Path (Get-Location) "nexus-gui\target\release\nexus-tailscale-gui.exe"
-          Write-Host "GUI binary path: $bin"
-          if (-not (Test-Path -LiteralPath $bin)) {
-            $names = (Get-ChildItem "nexus-gui/target/release" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)($($_.Length))" }) -join ', '
-            Write-Host "::error title=gui-missing::$bin not found; release dir: $names"
-            exit 1
-          }
-          $magic = [System.IO.File]::ReadAllBytes($bin)[0..1] -join ','
-          Write-Host "GUI binary magic=$magic"
-          if ($magic -ne '77,90') {
-            Write-Host "::error title=gui-not-pe::GUI binary is not a Windows PE executable (magic=$magic)"
-            exit 1
-          }
-          Copy-Item -LiteralPath $bin "dist/pkg/nexus-tailscale-gui.exe" -Force
-          if (-not (Test-Path "dist/pkg/nexus-tailscale-gui.exe")) {
-            Write-Host "::error title=gui-copy-failed::failed to copy GUI binary to dist/pkg"
-            exit 1
-          }
+          ls -lh "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}"
+          cp "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}" dist/pkg/
       - name: Build binaries
         shell: bash
         env:
@@ -130,19 +96,23 @@ jobs:
           CLI: put a server-managed config at /etc/nexus/tailscale.json
              (or /etc/tailscale/config.hujson), then start tailscaled.
           EOF
-      - name: Package
+      - name: Package (Unix)
+        if: matrix.goos != 'windows'
         shell: bash
         run: |
           set -euo pipefail
           cd dist/pkg
           base="nexus-tailscale-${{ matrix.goos }}-${{ matrix.goarch }}"
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            zip -r "../${base}.zip" .
-          else
-            tar -czf "../${base}.tar.gz" .
-          fi
+          tar -czf "../${base}.tar.gz" .
           cd ..
           ls -lh
+      - name: Package (Windows)
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -Path "dist/pkg/*" -DestinationPath "dist/nexus-tailscale-windows-amd64.zip" -Force
+          Get-ChildItem dist | Format-Table Name,Length
       - uses: actions/upload-artifact@v4
         with:
           name: nexus-tailscale-${{ matrix.goos }}-${{ matrix.goarch }}
