@@ -60,13 +60,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "which cargo: $(command -v cargo || true)"
           if ! cargo build --release --manifest-path nexus-gui/Cargo.toml > cargo-build.log 2>&1; then
-            tail -60 cargo-build.log | sed 's/^/::error::/'
+            {
+              echo "### Rust GUI build failed"
+              echo '```'
+              tail -80 cargo-build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
             cat cargo-build.log
             exit 1
           fi
           mkdir -p dist/pkg
-          cp "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}" dist/pkg/
+          BIN="nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}"
+          if [ ! -f "$BIN" ]; then
+            {
+              echo "### GUI binary missing: $BIN"
+              echo '```'
+              find nexus-gui/target/release -maxdepth 1 -type f 2>/dev/null || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          cp "$BIN" dist/pkg/
       - name: Build binaries
         shell: bash
         env:
