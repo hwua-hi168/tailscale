@@ -85,20 +85,20 @@ jobs:
             exit $rc
           }
           New-Item -ItemType Directory -Force dist/pkg | Out-Null
-          $candidates = Get-ChildItem "nexus-gui/target/release" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^nexus-tailscale-gui(\.exe)?$' }
-          if (-not $candidates) {
-            $names = (Get-ChildItem "nexus-gui/target/release" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '
-            Write-Host "::error title=gui-missing::nexus-tailscale-gui binary not found; release dir: $names"
+          $bin = Join-Path (Get-Location) "nexus-gui\target\release\nexus-tailscale-gui.exe"
+          Write-Host "GUI binary path: $bin"
+          if (-not (Test-Path -LiteralPath $bin)) {
+            $names = (Get-ChildItem "nexus-gui/target/release" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)($($_.Length))" }) -join ', '
+            Write-Host "::error title=gui-missing::$bin not found; release dir: $names"
             exit 1
           }
-          $bin = $candidates | Select-Object -First 1
-          $magic = [System.IO.File]::ReadAllBytes($bin.FullName)[0..1] -join ','
-          Write-Host "GUI binary: $($bin.FullName) magic=$magic"
+          $magic = [System.IO.File]::ReadAllBytes($bin)[0..1] -join ','
+          Write-Host "GUI binary magic=$magic"
           if ($magic -ne '77,90') {
             Write-Host "::error title=gui-not-pe::GUI binary is not a Windows PE executable (magic=$magic)"
             exit 1
           }
-          Copy-Item $bin.FullName "dist/pkg/nexus-tailscale-gui.exe" -Force
+          Copy-Item -LiteralPath $bin "dist/pkg/nexus-tailscale-gui.exe" -Force
           if (-not (Test-Path "dist/pkg/nexus-tailscale-gui.exe")) {
             Write-Host "::error title=gui-copy-failed::failed to copy GUI binary to dist/pkg"
             exit 1
