@@ -1,7 +1,8 @@
 # Nexus self-hosted Tailscale/Headscale fork
 
 - Open-source repository: https://github.com/hwua-hi168/tailscale
-- Download page (GitHub Releases): https://hwua-hi168.github.io/tailscale/
+- Download page (GitHub Pages; enable Settings -> Pages -> GitHub Actions): https://hwua-hi168.github.io/tailscale/
+- Releases download: https://github.com/hwua-hi168/tailscale/releases/latest
 - Default control server: `https://headscale.hi168.com`
 
 This fork defaults to the self-hosted Headscale control server:

@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -116,6 +116,20 @@ jobs:
           name: Nexus self-hosted client ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
           make_latest: true
           generate_release_notes: true
+          body: |
+            ## Nexus Self-hosted Tailscale 客户端
+
+            基于开源 Tailscale 客户端适配自建 Headscale 控制服务器。
+
+            - **开源项目地址**：https://github.com/hwua-hi168/tailscale
+            - **默认控制服务器**：https://headscale.hi168.com
+            - **Linux x64**：`nexus-tailscale-linux-amd64.tar.gz`
+            - **Linux ARM64**：`nexus-tailscale-linux-arm64.tar.gz`
+            - **macOS Intel / Apple Silicon**：`nexus-tailscale-darwin-amd64.tar.gz` / `nexus-tailscale-darwin-arm64.tar.gz`
+            - **Windows x64**：`nexus-tailscale-windows-amd64.zip`
+            - **校验和**：`SHA256SUMS`
+
+            使用说明见压缩包内 `README-NEXUS.md` 和 `nexus-tailscale-config.example.json`。
           files: |
             dist/nexus-tailscale-*
             dist/SHA256SUMS
