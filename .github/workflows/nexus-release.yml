@@ -57,12 +57,14 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Rust GUI wrapper
+        shell: bash
         run: |
           set -euo pipefail
           cargo build --release --manifest-path nexus-gui/Cargo.toml
           mkdir -p dist/pkg
           cp "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}" dist/pkg/
       - name: Build binaries
+        shell: bash
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
