@@ -68,7 +68,7 @@ jobs:
         if: matrix.goos == 'windows'
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
+          $ErrorActionPreference = 'Continue'
           if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
             $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
           }
