@@ -50,3 +50,18 @@ Release archives include `nexus-tailscale-gui`, a Rust desktop wrapper around th
 
 The default control URL is defined in `ipn.DefaultControlURL`; change it in `ipn/prefs.go` for a different
 Headscale deployment.
+
+## Windows code signing / SmartScreen
+
+To show the company as Windows publisher (`上海海文信息技术有限公司`) and to remove the
+"Windows protected your PC" SmartScreen warning, configure these GitHub repository secrets:
+
+- `WINDOWS_COD_SIGN_PFX_BASE64`: base64-encoded company code-signing certificate (`.pfx` / `.p12`)
+- `WINDOWS_COD_SIGN_PFX_PASSWORD`: certificate password
+
+The release workflow signs `nexus-tailscale-gui.exe`, `tailscale.exe` and `tailscaled.exe`
+with SHA-256 and a DigiCert timestamp. The certificate Subject/CN must be
+`上海海文信息技术有限公司`. An EV code-signing certificate gets SmartScreen trust
+immediately; an OV certificate may still trigger SmartScreen warnings until reputation is established.
+Without a CA-issued company certificate, Windows treats the files as unknown publisher —
+file metadata alone cannot change the SmartScreen publisher name.

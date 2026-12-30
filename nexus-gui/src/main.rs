@@ -473,6 +473,27 @@ impl eframe::App for NexusApp {
     }
 }
 
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    // Bundle an open-source CJK fallback font so Chinese UI text does not
+    // render as tofu boxes on Windows/macOS/Linux without system CJK fonts.
+    fonts.font_data.insert(
+        "nexus_cjk".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/DroidSansFallbackFull.ttf")),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("nexus_cjk".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push("nexus_cjk".to_owned());
+    ctx.set_fonts(fonts);
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 640.0]),
@@ -481,6 +502,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Nexus Tailscale",
         options,
-        Box::new(|_cc| Ok(Box::new(NexusApp::new()))),
+        Box::new(|cc| {
+            configure_fonts(&cc.egui_ctx);
+            Ok(Box::new(NexusApp::new()))
+        }),
     )
 }
