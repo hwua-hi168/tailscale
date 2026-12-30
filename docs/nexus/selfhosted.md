@@ -43,6 +43,8 @@ overridden by `tailscale set` (`Locked: true`).
 
 Release archives include `nexus-tailscale-gui`, a Rust desktop wrapper around the bundled `tailscale`/`tailscaled` binaries. Users can paste the auth key or drop the `nexus-tailscale.json` config exported by the cloud console and click Connect; no terminal commands are required. Source is in `nexus-gui/`.
 
+On Windows the archive also contains `wintun.dll` (required for the Windows TUN device; must remain next to `tailscaled.exe`), and the GUI requests UAC elevation automatically. The GUI starts `tailscaled` with `--windows-mode=dev` using a per-user named pipe and writes daemon logs to `%LOCALAPPDATA%\NexusTailscale\tailscaled.log`.
+
 ## Build
 
     go build ./cmd/tailscaled

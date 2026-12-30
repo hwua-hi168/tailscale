@@ -113,6 +113,80 @@ fn binary_path(name: &str) -> PathBuf {
     PathBuf::from(file)
 }
 
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_cmd: &mut Command) {}
+
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn IsUserAnAdmin() -> i32;
+    }
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn maybe_relaunch_elevated() {
+    if is_elevated() || std::env::var_os("NEXUS_TAILSCALE_NO_ELEVATE").is_some() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let path = exe.to_string_lossy().replace('\'', "''");
+        let script = format!("Start-Process -FilePath '{}' -Verb RunAs -ErrorAction Stop", path);
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        hide_console_window(&mut cmd);
+        if let Ok(status) = cmd.status() {
+            if status.success() {
+                std::process::exit(0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn maybe_relaunch_elevated() {}
+
+fn daemon_log_path() -> PathBuf {
+    data_dir().join("tailscaled.log")
+}
+
+fn read_log_tail(path: &Path, max_chars: usize) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let tail: String = trimmed.chars().rev().take(max_chars).collect();
+        tail.chars().rev().collect()
+    }
+}
+
+fn open_daemon_log(path: &Path) -> Option<fs::File> {
+    if let Ok(md) = fs::metadata(path) {
+        if md.len() > 512 * 1024 {
+            let _ = fs::write(path, b"");
+        }
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
 fn run_tailscale(args: &[String]) -> Result<Output, String> {
     let ts = binary_path("tailscale");
     let mut cmd = Command::new(&ts);
@@ -121,6 +195,7 @@ fn run_tailscale(args: &[String]) -> Result<Output, String> {
         cmd.arg(a);
     }
     cmd.stdin(Stdio::null());
+    hide_console_window(&mut cmd);
     cmd.output().map_err(|e| format!("无法执行 {}: {e}", ts.display()))
 }
 
@@ -141,29 +216,62 @@ fn ensure_daemon(data: &Path) -> Result<(), String> {
     }
     let _ = fs::create_dir_all(data.join("state"));
     let tailscaled = binary_path("tailscaled");
+    #[cfg(windows)]
+    {
+        let dll = tailscaled.with_file_name("wintun.dll");
+        if !dll.exists() && !Path::new(r"C:\Windows\System32\wintun.dll").exists() {
+            return Err(format!(
+                "缺少 wintun.dll：请确认 {} 与程序位于同一目录（Release 压缩包已包含）",
+                dll.display()
+            ));
+        }
+    }
+    let logpath = data.join("tailscaled.log");
     let mut cmd = Command::new(&tailscaled);
     cmd.arg(format!("--socket={}", socket_arg()))
         .arg(format!("--statedir={}", data.join("state").display()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        // Custom named pipes are only accepted by tailscaled on Windows when
+        // explicitly started in dev mode; without this flag tailscaled exits
+        // immediately with "--socket ... is not under ProtectedPrefix".
+        cmd.arg("--windows-mode=dev");
     }
+    if let Some(logfile) = open_daemon_log(&logpath) {
+        match logfile.try_clone() {
+            Ok(outfile) => {
+                cmd.stdout(Stdio::from(outfile));
+                cmd.stderr(Stdio::from(logfile));
+            }
+            Err(_) => {
+                cmd.stdout(Stdio::null());
+                cmd.stderr(Stdio::null());
+            }
+        }
+    } else {
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+    }
+    hide_console_window(&mut cmd);
     cmd.spawn()
         .map_err(|e| format!("无法启动 {}（请以管理员/root 身份运行）: {e}", tailscaled.display()))?;
 
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(8) {
+    while start.elapsed() < Duration::from_secs(15) {
         if daemon_running() {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(500));
     }
-    Err("tailscaled 启动超时，请确认以管理员/root 身份运行，且目录中同时包含 tailscale 与 tailscaled".to_string())
+    let tail = read_log_tail(&logpath, 1200);
+    if tail.is_empty() {
+        Err("tailscaled 启动超时，请确认以管理员/root 身份运行，且目录中同时包含 tailscale、tailscaled（Windows 还需 wintun.dll）".to_string())
+    } else {
+        Err(format!(
+            "tailscaled 启动超时，请确认以管理员/root 身份运行。最近日志：\n{tail}"
+        ))
+    }
 }
 
 struct NexusApp {
@@ -177,10 +285,12 @@ struct NexusApp {
     detail: String,
     connected: bool,
     busy: bool,
+    elevated: bool,
 }
 
 impl NexusApp {
     fn new() -> Self {
+        let elevated = is_elevated();
         let mut app = Self {
             server_url: "https://headscale.hi168.com".to_string(),
             auth_key: String::new(),
@@ -188,12 +298,19 @@ impl NexusApp {
             tags: String::new(),
             accept_routes: true,
             accept_dns: true,
-            status: "未连接".to_string(),
-            detail: "请粘贴平台生成的接入密钥，然后点击「连接」".to_string(),
+            status: if elevated { "未连接".to_string() } else { "需要管理员权限".to_string() },
+            detail: if elevated {
+                "请粘贴平台生成的接入密钥，然后点击「连接」".to_string()
+            } else {
+                "Tailscale TUN 需要管理员权限：请右键「以管理员身份运行」本程序，或在 UAC 弹窗中允许提权".to_string()
+            },
             connected: false,
             busy: false,
+            elevated,
         };
-        app.refresh_status();
+        if elevated {
+            app.refresh_status();
+        }
         app
     }
 
@@ -258,7 +375,12 @@ impl NexusApp {
                     if msg.contains("failed to connect") || msg.contains("dial") || msg.contains("Cannot connect") {
                         self.connected = false;
                         self.status = "未启动".to_string();
-                        self.detail = "tailscaled 尚未启动；点击「连接」将由客户端自动启动".to_string();
+                        let log_tail = read_log_tail(&daemon_log_path(), 800);
+                        self.detail = if log_tail.is_empty() {
+                            "tailscaled 尚未启动；点击「连接」将由客户端自动启动".to_string()
+                        } else {
+                            format!("tailscaled 尚未启动；点击「连接」将由客户端自动启动\n最近日志：\n{log_tail}")
+                        };
                     } else {
                         self.connected = false;
                         self.status = "未连接".to_string();
@@ -307,6 +429,11 @@ impl NexusApp {
     }
 
     fn connect(&mut self) {
+        if !self.elevated {
+            self.status = "需要管理员权限".to_string();
+            self.detail = "Tailscale TUN 需要管理员权限：请关闭本程序后右键「以管理员身份运行」，或在 UAC 弹窗中允许提权".to_string();
+            return;
+        }
         if self.server_url.trim().is_empty() {
             self.detail = "控制服务器地址不能为空".to_string();
             return;
@@ -495,6 +622,7 @@ fn configure_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    maybe_relaunch_elevated();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 640.0]),
         ..Default::default()
