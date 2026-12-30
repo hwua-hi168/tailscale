@@ -42,9 +42,10 @@ jobs:
             archive: tar.gz
           - goos: darwin
             goarch: arm64
-            runner: macos-latest
+            runner: macos-15-intel
             ext: ""
             archive: tar.gz
+            rust_target: aarch64-apple-darwin
           - goos: windows
             goarch: amd64
             runner: windows-latest
@@ -68,10 +69,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path nexus-gui/Cargo.toml
           mkdir -p dist/pkg
-          ls -lh "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}"
-          cp "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}" dist/pkg/
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            rustup target add "${{ matrix.rust_target }}"
+            cargo build --release --manifest-path nexus-gui/Cargo.toml --target "${{ matrix.rust_target }}"
+            out="nexus-gui/target/${{ matrix.rust_target }}/release/nexus-tailscale-gui${{ matrix.ext }}"
+          else
+            cargo build --release --manifest-path nexus-gui/Cargo.toml
+            out="nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}"
+          fi
+          ls -lh "$out"
+          cp "$out" dist/pkg/
       - name: Build binaries
         shell: bash
         env:
