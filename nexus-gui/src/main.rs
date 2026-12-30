@@ -85,7 +85,7 @@ fn data_dir() -> PathBuf {
 fn socket_arg() -> String {
     #[cfg(windows)]
     {
-        return "\\\\.\\pipe\\nexus-tailscaled".to_string();
+        return "\\\\.\\pipe\\nexus-tailscaled-v2".to_string();
     }
     #[cfg(not(windows))]
     {
@@ -93,6 +93,17 @@ fn socket_arg() -> String {
             .join("nexus-tailscaled.sock")
             .to_string_lossy()
             .to_string()
+    }
+}
+
+fn state_dir(data: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        return data.join("state-v2");
+    }
+    #[cfg(not(windows))]
+    {
+        data.join("state")
     }
 }
 
@@ -262,63 +273,6 @@ fn daemon_running() -> bool {
     }
 }
 
-#[cfg(windows)]
-fn cleanup_stale_windows_tailscale(_tailscaled: &Path) {
-    // Avoid PowerShell/WMI here: those can be slow or blocked on some machines.
-    // Kill leftover bundled tailscaled processes and remove old/new Wintun PnP
-    // devices directly via native Windows tools with hard timeouts.
-    let mut kill = Command::new("taskkill.exe");
-    kill.args(["/F", "/IM", "tailscaled.exe"]);
-    hide_console_window(&mut kill);
-    let _ = run_command_status_timeout(kill, Duration::from_secs(4));
-
-    for guid in [
-        r"SWD\WINTUN\{37217669-42da-4657-a55b-0d995d328250}", // old Tailscale GUID
-        r"SWD\WINTUN\{a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d}", // Nexus-specific GUID
-    ] {
-        let mut remove = Command::new("pnputil.exe");
-        remove.args(["/remove-device", guid]);
-        hide_console_window(&mut remove);
-        let _ = run_command_status_timeout(remove, Duration::from_secs(4));
-    }
-}
-
-#[cfg(not(windows))]
-fn cleanup_stale_windows_tailscale(_tailscaled: &Path) {}
-
-#[cfg(windows)]
-fn ensure_windows_firewall_rules(tailscaled: &Path) {
-    let marker = data_dir().join("firewall_program.txt");
-    let exe_str = tailscaled.to_string_lossy().to_string();
-    if fs::read_to_string(&marker)
-        .map(|s| s.trim() == exe_str)
-        .unwrap_or(false)
-    {
-        return;
-    }
-    let exe = exe_str.replace('"', "");
-    let script = format!(
-        concat!(
-            "netsh advfirewall firewall delete rule name=\"NexusTailscale-Tailscaled-In\" >nul 2>&1 & ",
-            "netsh advfirewall firewall delete rule name=\"NexusTailscale-Tailscaled-Out\" >nul 2>&1 & ",
-            "netsh advfirewall firewall delete rule name=\"NexusTailscale-UDP41641-In\" >nul 2>&1 & ",
-            "netsh advfirewall firewall add rule name=\"NexusTailscale-Tailscaled-In\" dir=in action=allow program=\"{exe}\" enable=yes profile=any >nul & ",
-            "netsh advfirewall firewall add rule name=\"NexusTailscale-Tailscaled-Out\" dir=out action=allow program=\"{exe}\" enable=yes profile=any >nul & ",
-            "netsh advfirewall firewall add rule name=\"NexusTailscale-UDP41641-In\" dir=in action=allow protocol=UDP localport=41641 enable=yes profile=any >nul"
-        ),
-        exe = exe
-    );
-    let mut cmd = Command::new("cmd.exe");
-    cmd.args(["/C", &script]);
-    hide_console_window(&mut cmd);
-    if let Ok(true) = run_command_status_timeout(cmd, Duration::from_secs(8)) {
-        let _ = fs::write(&marker, exe_str);
-    }
-}
-
-#[cfg(not(windows))]
-fn ensure_windows_firewall_rules(_tailscaled: &Path) {}
-
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -383,7 +337,8 @@ fn ensure_daemon(data: &Path) -> Result<(), String> {
     if daemon_running() {
         return Ok(());
     }
-    let _ = fs::create_dir_all(data.join("state"));
+    let state_path = state_dir(data);
+    let _ = fs::create_dir_all(&state_path);
     let tailscaled = binary_path("tailscaled");
     #[cfg(windows)]
     {
@@ -397,17 +352,9 @@ fn ensure_daemon(data: &Path) -> Result<(), String> {
     }
     let logpath = data.join("tailscaled.log");
     let _ = fs::write(&logpath, b"");
-    #[cfg(windows)]
-    {
-        // Kill leftover tailscaled processes from this bundle and remove stale
-        // Tailscale/Wintun adapters before starting a new daemon. This recovers
-        // from the common "stub device creation: file already exists" error.
-        cleanup_stale_windows_tailscale(&tailscaled);
-        ensure_windows_firewall_rules(&tailscaled);
-    }
     let mut cmd = Command::new(&tailscaled);
     cmd.arg(format!("--socket={}", socket_arg()))
-        .arg(format!("--statedir={}", data.join("state").display()))
+        .arg(format!("--statedir={}", state_path.display()))
         .stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -437,7 +384,7 @@ fn ensure_daemon(data: &Path) -> Result<(), String> {
         .map_err(|e| format!("无法启动 {}（请以管理员/root 身份运行）: {e}", tailscaled.display()))?;
 
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(12) {
+    while start.elapsed() < Duration::from_secs(15) {
         if daemon_running() {
             return Ok(());
         }
@@ -448,8 +395,6 @@ fn ensure_daemon(data: &Path) -> Result<(), String> {
     }
     let _ = child.kill();
     let _ = child.wait();
-    #[cfg(windows)]
-    cleanup_stale_windows_tailscale(&tailscaled);
     let tail = read_log_tail(&logpath, 4000);
     Err(friendly_daemon_error(&tail))
 }
