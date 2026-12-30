@@ -263,34 +263,24 @@ fn daemon_running() -> bool {
 }
 
 #[cfg(windows)]
-fn cleanup_stale_windows_tailscale(tailscaled: &Path) {
-    let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$target = $env:NEXUS_TS_EXE
-$guid = '{37217669-42da-4657-a55b-0d995d328250}'
-Get-CimInstance Win32_Process -Filter "Name='tailscaled.exe'" | Where-Object {
-  ($_.ExecutablePath -and ($_.ExecutablePath -ieq $target)) -or
-  ($_.CommandLine -and ($_.CommandLine -match 'nexus-tailscaled|NexusTailscale'))
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-Start-Sleep -Milliseconds 500
-Get-NetAdapter -IncludeHidden | Where-Object {
-  $_.Name -eq 'Tailscale' -or ($_.InterfaceGuid -and ($_.InterfaceGuid.ToString() -ieq $guid))
-} | ForEach-Object {
-  Disable-NetAdapter -Name $_.Name -Confirm:$false
-  Remove-NetAdapter -Name $_.Name -Confirm:$false
-}
-Get-PnpDevice -Class Net | Where-Object {
-  $_.FriendlyName -eq 'Tailscale' -or ($_.InstanceId -and ($_.InstanceId -like '*37217669-42da-4657-a55b-0d995d328250*'))
-} | ForEach-Object {
-  Disable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false
-  & pnputil.exe /remove-device $_.InstanceId | Out-Null
-}
-"#;
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    cmd.env("NEXUS_TS_EXE", tailscaled.as_os_str());
-    hide_console_window(&mut cmd);
-    let _ = run_command_status_timeout(cmd, Duration::from_secs(8));
+fn cleanup_stale_windows_tailscale(_tailscaled: &Path) {
+    // Avoid PowerShell/WMI here: those can be slow or blocked on some machines.
+    // Kill leftover bundled tailscaled processes and remove old/new Wintun PnP
+    // devices directly via native Windows tools with hard timeouts.
+    let mut kill = Command::new("taskkill.exe");
+    kill.args(["/F", "/IM", "tailscaled.exe"]);
+    hide_console_window(&mut kill);
+    let _ = run_command_status_timeout(kill, Duration::from_secs(4));
+
+    for guid in [
+        r"SWD\WINTUN\{37217669-42da-4657-a55b-0d995d328250}", // old Tailscale GUID
+        r"SWD\WINTUN\{a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d}", // Nexus-specific GUID
+    ] {
+        let mut remove = Command::new("pnputil.exe");
+        remove.args(["/remove-device", guid]);
+        hide_console_window(&mut remove);
+        let _ = run_command_status_timeout(remove, Duration::from_secs(4));
+    }
 }
 
 #[cfg(not(windows))]
@@ -306,22 +296,22 @@ fn ensure_windows_firewall_rules(tailscaled: &Path) {
     {
         return;
     }
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$exe = $env:NEXUS_TS_EXE
-$names = @('Nexus Tailscale tailscaled In','Nexus Tailscale tailscaled Out','Nexus Tailscale UDP 41641 In')
-foreach ($n in $names) {
-  Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-}
-New-NetFirewallRule -DisplayName 'Nexus Tailscale tailscaled In' -Direction Inbound -Program $exe -Action Allow -Profile Any | Out-Null
-New-NetFirewallRule -DisplayName 'Nexus Tailscale tailscaled Out' -Direction Outbound -Program $exe -Action Allow -Profile Any | Out-Null
-New-NetFirewallRule -DisplayName 'Nexus Tailscale UDP 41641 In' -Direction Inbound -Protocol UDP -LocalPort 41641 -Action Allow -Profile Any | Out-Null
-"#;
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    cmd.env("NEXUS_TS_EXE", &exe_str);
+    let exe = exe_str.replace('"', "");
+    let script = format!(
+        concat!(
+            "netsh advfirewall firewall delete rule name=\"NexusTailscale-Tailscaled-In\" >nul 2>&1 & ",
+            "netsh advfirewall firewall delete rule name=\"NexusTailscale-Tailscaled-Out\" >nul 2>&1 & ",
+            "netsh advfirewall firewall delete rule name=\"NexusTailscale-UDP41641-In\" >nul 2>&1 & ",
+            "netsh advfirewall firewall add rule name=\"NexusTailscale-Tailscaled-In\" dir=in action=allow program=\"{exe}\" enable=yes profile=any >nul & ",
+            "netsh advfirewall firewall add rule name=\"NexusTailscale-Tailscaled-Out\" dir=out action=allow program=\"{exe}\" enable=yes profile=any >nul & ",
+            "netsh advfirewall firewall add rule name=\"NexusTailscale-UDP41641-In\" dir=in action=allow protocol=UDP localport=41641 enable=yes profile=any >nul"
+        ),
+        exe = exe
+    );
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/C", &script]);
     hide_console_window(&mut cmd);
-    if let Ok(true) = run_command_status_timeout(cmd, Duration::from_secs(12)) {
+    if let Ok(true) = run_command_status_timeout(cmd, Duration::from_secs(8)) {
         let _ = fs::write(&marker, exe_str);
     }
 }
@@ -464,7 +454,13 @@ fn ensure_daemon(data: &Path) -> Result<(), String> {
     Err(friendly_daemon_error(&tail))
 }
 
+enum ConnectMsg {
+    Progress(String),
+    Done(Result<String, String>),
+}
+
 fn do_connect(
+    tx: &mpsc::Sender<ConnectMsg>,
     server_url: String,
     auth_key: String,
     hostname: String,
@@ -472,7 +468,11 @@ fn do_connect(
     accept_routes: bool,
     accept_dns: bool,
 ) -> Result<String, String> {
+    let progress = |msg: &str| {
+        let _ = tx.send(ConnectMsg::Progress(msg.to_string()));
+    };
     let dir = data_dir();
+    progress("正在清理旧进程并启动 tailscaled…");
     let mut daemon_result = ensure_daemon(&dir);
     #[cfg(windows)]
     {
@@ -481,10 +481,12 @@ fn do_connect(
             Ok(()) => false,
         };
         if retry {
+            progress("首次启动失败，正在自动清理并重试启动 tailscaled…");
             daemon_result = ensure_daemon(&dir);
         }
     }
     daemon_result?;
+    progress("tailscaled 已启动，正在连接 Headscale…");
     let mut args = vec![
         "up".to_string(),
         format!("--login-server={}", server_url.trim()),
@@ -554,7 +556,7 @@ struct NexusApp {
     connected: bool,
     busy: bool,
     elevated: bool,
-    connect_rx: Option<Receiver<Result<String, String>>>,
+    connect_rx: Option<Receiver<ConnectMsg>>,
     connect_started: Option<Instant>,
 }
 
@@ -741,8 +743,8 @@ impl NexusApp {
         let accept_routes = self.accept_routes;
         let accept_dns = self.accept_dns;
         std::thread::spawn(move || {
-            let res = do_connect(server_url, auth_key, hostname, tags, accept_routes, accept_dns);
-            let _ = tx.send(res);
+            let res = do_connect(&tx, server_url, auth_key, hostname, tags, accept_routes, accept_dns);
+            let _ = tx.send(ConnectMsg::Done(res));
         });
     }
 
@@ -772,14 +774,34 @@ impl eframe::App for NexusApp {
         if self.busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if self.busy && self.connect_rx.is_some() {
+            if let Some(started) = self.connect_started {
+                if started.elapsed() > Duration::from_secs(60) {
+                    self.connect_rx = None;
+                    self.busy = false;
+                    self.connect_started = None;
+                    self.status = "连接超时".to_string();
+                    self.detail = "连接操作超过 60 秒已取消。请确认已允许管理员权限、未被杀毒/防火墙拦截，并查看 %LOCALAPPDATA%\\NexusTailscale\\tailscaled.log".to_string();
+                }
+            }
+        }
         if self.connect_rx.is_some() {
             let mut done: Option<Result<String, String>> = None;
             if let Some(rx) = &self.connect_rx {
-                match rx.try_recv() {
-                    Ok(res) => done = Some(res),
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => {
-                        done = Some(Err("连接线程异常退出，请重试".to_string()))
+                loop {
+                    match rx.try_recv() {
+                        Ok(ConnectMsg::Progress(msg)) => {
+                            self.detail = msg;
+                        }
+                        Ok(ConnectMsg::Done(res)) => {
+                            done = Some(res);
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            done = Some(Err("连接线程异常退出，请重试".to_string()));
+                            break;
+                        }
                     }
                 }
             }
@@ -835,7 +857,7 @@ impl eframe::App for NexusApp {
             egui::Frame::group(ui.style())
                 .fill(egui::Color32::WHITE)
                 .stroke(egui::Stroke::new(
-                    1.0,
+                    1.0_f32,
                     egui::Color32::from_rgb(226, 232, 240),
                 ))
                 .rounding(egui::Rounding::same(12.0))
