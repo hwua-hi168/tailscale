@@ -188,20 +188,71 @@ fn open_daemon_log(path: &Path) -> Option<fs::File> {
         .ok()
 }
 
-fn run_tailscale(args: &[String]) -> Result<Output, String> {
+fn run_command_capture_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("命令执行超时（{} 秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn run_command_status_timeout(mut cmd: Command, timeout: Duration) -> Result<bool, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(st.success()),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("命令执行超时（{} 秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn run_tailscale_timeout(args: &[String], timeout: Duration) -> Result<Output, String> {
     let ts = binary_path("tailscale");
     let mut cmd = Command::new(&ts);
     cmd.arg(format!("--socket={}", socket_arg()));
     for a in args {
         cmd.arg(a);
     }
-    cmd.stdin(Stdio::null());
     hide_console_window(&mut cmd);
-    cmd.output().map_err(|e| format!("无法执行 {}: {e}", ts.display()))
+    run_command_capture_timeout(cmd, timeout)
+        .map_err(|e| format!("无法执行 {}：{e}", ts.display()))
+}
+
+fn run_tailscale(args: &[String]) -> Result<Output, String> {
+    run_tailscale_timeout(args, Duration::from_secs(30))
 }
 
 fn run_tailscale_status() -> Result<Output, String> {
-    run_tailscale(&["status".to_string(), "--json".to_string()])
+    run_tailscale_timeout(
+        &["status".to_string(), "--json".to_string()],
+        Duration::from_secs(4),
+    )
 }
 
 fn daemon_running() -> bool {
@@ -216,16 +267,21 @@ fn cleanup_stale_windows_tailscale(tailscaled: &Path) {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $target = $env:NEXUS_TS_EXE
+$guid = '{37217669-42da-4657-a55b-0d995d328250}'
 Get-CimInstance Win32_Process -Filter "Name='tailscaled.exe'" | Where-Object {
   ($_.ExecutablePath -and ($_.ExecutablePath -ieq $target)) -or
   ($_.CommandLine -and ($_.CommandLine -match 'nexus-tailscaled|NexusTailscale'))
 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Start-Sleep -Milliseconds 500
-Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -eq 'Tailscale' -or $_.Name -like 'Tailscale*' -or $_.InterfaceDescription -match 'Wintun|Tailscale' } | ForEach-Object {
+Get-NetAdapter -IncludeHidden | Where-Object {
+  $_.Name -eq 'Tailscale' -or ($_.InterfaceGuid -and ($_.InterfaceGuid.ToString() -ieq $guid))
+} | ForEach-Object {
   Disable-NetAdapter -Name $_.Name -Confirm:$false
   Remove-NetAdapter -Name $_.Name -Confirm:$false
 }
-Get-PnpDevice -Class Net | Where-Object { $_.FriendlyName -match 'Wintun|Tailscale' -or $_.InstanceId -match 'WINTUN|Tailscale' } | ForEach-Object {
+Get-PnpDevice -Class Net | Where-Object {
+  $_.FriendlyName -eq 'Tailscale' -or ($_.InstanceId -and ($_.InstanceId -like '*37217669-42da-4657-a55b-0d995d328250*'))
+} | ForEach-Object {
   Disable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false
   & pnputil.exe /remove-device $_.InstanceId | Out-Null
 }
@@ -234,7 +290,7 @@ Get-PnpDevice -Class Net | Where-Object { $_.FriendlyName -match 'Wintun|Tailsca
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     cmd.env("NEXUS_TS_EXE", tailscaled.as_os_str());
     hide_console_window(&mut cmd);
-    let _ = cmd.output();
+    let _ = run_command_status_timeout(cmd, Duration::from_secs(8));
 }
 
 #[cfg(not(windows))]
@@ -265,10 +321,8 @@ New-NetFirewallRule -DisplayName 'Nexus Tailscale UDP 41641 In' -Direction Inbou
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     cmd.env("NEXUS_TS_EXE", &exe_str);
     hide_console_window(&mut cmd);
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let _ = fs::write(&marker, exe_str);
-        }
+    if let Ok(true) = run_command_status_timeout(cmd, Duration::from_secs(12)) {
+        let _ = fs::write(&marker, exe_str);
     }
 }
 
@@ -501,6 +555,7 @@ struct NexusApp {
     busy: bool,
     elevated: bool,
     connect_rx: Option<Receiver<Result<String, String>>>,
+    connect_started: Option<Instant>,
 }
 
 impl NexusApp {
@@ -523,6 +578,7 @@ impl NexusApp {
             busy: false,
             elevated,
             connect_rx: None,
+            connect_started: None,
         };
         if elevated {
             app.refresh_status();
@@ -673,6 +729,7 @@ impl NexusApp {
             return;
         }
         self.busy = true;
+        self.connect_started = Some(Instant::now());
         self.status = "连接中…".to_string();
         self.detail = "正在清理旧网络环境、启动 tailscaled 并连接 Headscale，请稍候…".to_string();
         let (tx, rx) = mpsc::channel();
@@ -729,6 +786,7 @@ impl eframe::App for NexusApp {
             if let Some(res) = done {
                 self.connect_rx = None;
                 self.busy = false;
+                self.connect_started = None;
                 match res {
                     Ok(msg) => {
                         self.status = "已发起连接".to_string();
@@ -758,67 +816,175 @@ impl eframe::App for NexusApp {
                 Err(e) => self.detail = e,
             }
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.heading("Nexus 自建版 Tailscale");
-            ui.label("通过 Headscale + WireGuard/Tailscale 安全访问云端资源（无需命令行）");
-            ui.add_space(10.0);
+        let panel_frame = egui::Frame::default()
+            .fill(egui::Color32::from_rgb(245, 247, 251))
+            .inner_margin(egui::Margin::symmetric(24.0, 20.0));
+        egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new("Nexus 自建版 Tailscale")
+                    .size(24.0)
+                    .strong()
+                    .color(egui::Color32::from_rgb(15, 23, 42)),
+            );
+            ui.label(
+                egui::RichText::new("通过 Headscale + WireGuard/Tailscale 安全访问云端资源")
+                    .color(egui::Color32::from_rgb(100, 116, 139)),
+            );
+            ui.add_space(14.0);
 
-            egui::Grid::new("config_grid")
-                .num_columns(2)
-                .spacing([12.0, 10.0])
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::WHITE)
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgb(226, 232, 240),
+                ))
+                .rounding(egui::Rounding::same(12.0))
+                .inner_margin(egui::Margin::symmetric(18.0, 16.0))
                 .show(ui, |ui| {
-                    ui.label("控制服务器");
-                    ui.add(egui::TextEdit::singleline(&mut self.server_url).desired_width(420.0));
-                    ui.end_row();
+                    ui.set_width(ui.available_width());
+                    egui::Grid::new("config_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 12.0])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("控制服务器").strong());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.server_url)
+                                    .desired_width(520.0),
+                            );
+                            ui.end_row();
 
-                    ui.label("接入密钥");
-                    ui.add(egui::TextEdit::singleline(&mut self.auth_key).password(true).desired_width(420.0).hint_text("粘贴云端互联「添加设备」生成的密钥"));
-                    ui.end_row();
+                            ui.label(egui::RichText::new("接入密钥").strong());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.auth_key)
+                                    .password(true)
+                                    .desired_width(520.0)
+                                    .hint_text("粘贴云端互联「添加设备」生成的密钥"),
+                            );
+                            ui.end_row();
 
-                    ui.label("设备主机名");
-                    ui.add(egui::TextEdit::singleline(&mut self.hostname).desired_width(420.0));
-                    ui.end_row();
+                            ui.label(egui::RichText::new("设备主机名").strong());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.hostname)
+                                    .desired_width(520.0),
+                            );
+                            ui.end_row();
 
-                    ui.label("标签（可选）");
-                    ui.add(egui::TextEdit::singleline(&mut self.tags).desired_width(420.0).hint_text("例如 tag:ns-6，多个用逗号分隔"));
-                    ui.end_row();
+                            ui.label(egui::RichText::new("标签（可选）").strong());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.tags)
+                                    .desired_width(520.0)
+                                    .hint_text("例如 tag:ns-6，多个用逗号分隔"),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.accept_routes,
+                        "接受路由（--accept-routes，访问集群网段必选）",
+                    );
+                    ui.checkbox(&mut self.accept_dns, "使用 Headscale DNS");
                 });
-            ui.checkbox(&mut self.accept_routes, "接受路由（--accept-routes，访问集群网段必选）");
-            ui.checkbox(&mut self.accept_dns, "使用 Headscale DNS");
-            ui.add_space(8.0);
 
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let connect_label = if self.busy { "连接中…" } else { "连接" };
-                if ui.add_enabled(!self.busy, egui::Button::new(connect_label)).clicked() {
+                let connect_btn = egui::Button::new(
+                    egui::RichText::new(connect_label)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(if self.busy {
+                    egui::Color32::from_rgb(148, 163, 184)
+                } else {
+                    egui::Color32::from_rgb(37, 99, 235)
+                })
+                .min_size(egui::vec2(112.0, 34.0));
+                if ui.add_enabled(!self.busy, connect_btn).clicked() {
                     self.connect();
                 }
-                if ui.add_enabled(!self.busy, egui::Button::new("断开")).clicked() {
+                let disconnect_btn = egui::Button::new("断开").min_size(egui::vec2(84.0, 34.0));
+                if ui.add_enabled(!self.busy, disconnect_btn).clicked() {
                     self.disconnect();
                 }
-                if ui.add_enabled(!self.busy, egui::Button::new("刷新状态")).clicked() {
+                let refresh_btn = egui::Button::new("刷新状态").min_size(egui::vec2(96.0, 34.0));
+                if ui.add_enabled(!self.busy, refresh_btn).clicked() {
                     self.refresh_status();
                 }
                 if self.busy {
                     ui.spinner();
                 }
             });
-            ui.add_space(12.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(format!("当前状态：{}", self.status));
-                if self.busy {
-                    ui.spinner();
-                }
-            });
-            ui.add(egui::Label::new(self.detail.clone()).wrap());
-            ui.add_space(8.0);
-            ui.label("使用提示：");
-            ui.label("1. 从 GitHub Release 下载对应平台压缩包并解压，保持 tailscale、tailscaled 与本程序在同一目录；");
-            ui.label("2. 在云端互联页面点击「添加设备」，复制接入密钥粘贴到上方，或下载配置文件后拖入本窗口；");
-            ui.label("3. Windows 请以管理员身份运行本程序；Linux/macOS 请使用 root/sudo 启动；");
-            ui.label("4. 点击「连接」即可自动启动 tailscaled 并加入 Headscale，无需在命令行执行任何命令；");
-            ui.label("5. 开源项目：https://github.com/hwua-hi168/tailscale");
+            ui.add_space(14.0);
+
+            let (status_color, status_bg, status_border) = if self.busy {
+                (
+                    egui::Color32::from_rgb(29, 78, 216),
+                    egui::Color32::from_rgb(239, 246, 255),
+                    egui::Color32::from_rgb(191, 219, 254),
+                )
+            } else if self.connected {
+                (
+                    egui::Color32::from_rgb(21, 128, 61),
+                    egui::Color32::from_rgb(240, 253, 244),
+                    egui::Color32::from_rgb(187, 247, 208),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgb(71, 85, 105),
+                    egui::Color32::from_rgb(248, 250, 252),
+                    egui::Color32::from_rgb(226, 232, 240),
+                )
+            };
+            egui::Frame::group(ui.style())
+                .fill(status_bg)
+                .stroke(egui::Stroke::new(1.0_f32, status_border))
+                .rounding(egui::Rounding::same(12.0))
+                .inner_margin(egui::Margin::symmetric(18.0, 14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("当前状态：{}", self.status))
+                                .strong()
+                                .size(16.0)
+                                .color(status_color),
+                        );
+                        if self.busy {
+                            ui.spinner();
+                            if let Some(started) = self.connect_started {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "已等待 {} 秒",
+                                        started.elapsed().as_secs()
+                                    ))
+                                    .color(egui::Color32::from_rgb(100, 116, 139)),
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(self.detail.clone())
+                                .color(egui::Color32::from_rgb(51, 65, 85)),
+                        )
+                        .wrap(),
+                    );
+                });
+
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(egui::RichText::new("使用说明").strong())
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label("1. 完整解压压缩包，保持 tailscale、tailscaled（Windows 还需 wintun.dll）与本程序在同一目录；");
+                    ui.label("2. 在云端互联页面点击「添加设备」，复制接入密钥粘贴到上方，或下载配置文件后拖入本窗口；");
+                    ui.label("3. Windows 会自动请求管理员权限；Linux/macOS 请使用 root/sudo 启动；");
+                    ui.label("4. 点击「连接」即可自动启动 tailscaled 并加入 Headscale，无需在命令行执行任何命令；");
+                    ui.hyperlink_to(
+                        "5. 开源项目：https://github.com/hwua-hi168/tailscale",
+                        "https://github.com/hwua-hi168/tailscale",
+                    );
+                });
         });
     }
 }
@@ -844,10 +1010,32 @@ fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn configure_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 6.0);
+    style.visuals = egui::Visuals::light();
+    style.visuals.panel_fill = egui::Color32::from_rgb(245, 247, 251);
+    style.visuals.window_fill = egui::Color32::WHITE;
+    style.visuals.extreme_bg_color = egui::Color32::from_rgb(248, 250, 252);
+    style.visuals.faint_bg_color = egui::Color32::from_rgb(248, 250, 252);
+    style.visuals.override_text_color = Some(egui::Color32::from_rgb(30, 41, 59));
+    style.visuals.selection.bg_fill = egui::Color32::from_rgb(37, 99, 235);
+    style.visuals.hyperlink_color = egui::Color32::from_rgb(37, 99, 235);
+    let rounding = egui::Rounding::same(8.0);
+    style.visuals.widgets.inactive.rounding = rounding;
+    style.visuals.widgets.hovered.rounding = rounding;
+    style.visuals.widgets.active.rounding = rounding;
+    style.visuals.widgets.open.rounding = rounding;
+    ctx.set_style(style);
+}
+
 fn main() -> eframe::Result<()> {
     maybe_relaunch_elevated();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 640.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([840.0, 640.0])
+            .with_min_inner_size([720.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -855,6 +1043,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             configure_fonts(&cc.egui_ctx);
+            configure_style(&cc.egui_ctx);
             Ok(Box::new(NexusApp::new()))
         }),
     )
