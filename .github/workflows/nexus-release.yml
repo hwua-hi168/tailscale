@@ -35,6 +35,16 @@ jobs:
             runner: ubuntu-24.04-arm
             ext: ""
             archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            runner: macos-15-intel
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            runner: macos-15-intel
+            ext: ""
+            archive: tar.gz
           - goos: windows
             goarch: amd64
             runner: windows-latest
@@ -186,14 +196,6 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Fetch macOS assets from previous release (macOS runner capacity fallback)
-        run: |
-          set -euo pipefail
-          cd dist
-          for a in nexus-tailscale-darwin-amd64.tar.gz nexus-tailscale-darwin-arm64.tar.gz; do
-            curl -fsSL --retry 3 -o "$a" "https://github.com/hwua-hi168/tailscale/releases/download/v1.107.0-nexus.15/$a"
-          done
-          ls -lh nexus-tailscale-darwin-*
       - name: Checksums
         run: |
           set -euo pipefail
