@@ -7,6 +7,7 @@ Rust desktop wrapper for the Nexus self-hosted Tailscale/Headscale client.
 - Requires Administrator (Windows) or root/sudo (Linux/macOS) because WireGuard TUN setup needs elevated privileges. On Windows the GUI automatically requests UAC elevation; it also hides console windows for `tailscale`/`tailscaled` commands.
 - Binaries `tailscale` / `tailscaled` must be placed next to `nexus-tailscale-gui` (the Release archives already include all three). The Windows archive also includes `wintun.dll` (required by Windows TUN); keep it next to `tailscaled.exe`.
 - On Windows, `tailscaled` is started with `--windows-mode=dev` using the per-user named pipe, and its output is written to `%LOCALAPPDATA%\NexusTailscale\tailscaled.log` for troubleshooting.
+- On Windows the GUI automatically cleans up stale bundled `tailscaled.exe` processes and leftover Tailscale/Wintun virtual adapters before connecting, retries once after cleanup, and silently adds Windows Firewall allow rules for `tailscaled.exe` and UDP 41641. Connecting runs in the background with a progress spinner so the window does not freeze.
 - The GUI embeds `assets/DroidSansFallbackFull.ttf` (Apache-2.0) as a CJK fallback font so Chinese UI labels render correctly on all platforms.
 
 ### Windows code signing

@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -210,6 +211,130 @@ fn daemon_running() -> bool {
     }
 }
 
+#[cfg(windows)]
+fn cleanup_stale_windows_tailscale(tailscaled: &Path) {
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$target = $env:NEXUS_TS_EXE
+Get-CimInstance Win32_Process -Filter "Name='tailscaled.exe'" | Where-Object {
+  ($_.ExecutablePath -and ($_.ExecutablePath -ieq $target)) -or
+  ($_.CommandLine -and ($_.CommandLine -match 'nexus-tailscaled|NexusTailscale'))
+} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep -Milliseconds 500
+Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -eq 'Tailscale' -or $_.Name -like 'Tailscale*' -or $_.InterfaceDescription -match 'Wintun|Tailscale' } | ForEach-Object {
+  Disable-NetAdapter -Name $_.Name -Confirm:$false
+  Remove-NetAdapter -Name $_.Name -Confirm:$false
+}
+Get-PnpDevice -Class Net | Where-Object { $_.FriendlyName -match 'Wintun|Tailscale' -or $_.InstanceId -match 'WINTUN|Tailscale' } | ForEach-Object {
+  Disable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false
+  & pnputil.exe /remove-device $_.InstanceId | Out-Null
+}
+"#;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd.env("NEXUS_TS_EXE", tailscaled.as_os_str());
+    hide_console_window(&mut cmd);
+    let _ = cmd.output();
+}
+
+#[cfg(not(windows))]
+fn cleanup_stale_windows_tailscale(_tailscaled: &Path) {}
+
+#[cfg(windows)]
+fn ensure_windows_firewall_rules(tailscaled: &Path) {
+    let marker = data_dir().join("firewall_program.txt");
+    let exe_str = tailscaled.to_string_lossy().to_string();
+    if fs::read_to_string(&marker)
+        .map(|s| s.trim() == exe_str)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$exe = $env:NEXUS_TS_EXE
+$names = @('Nexus Tailscale tailscaled In','Nexus Tailscale tailscaled Out','Nexus Tailscale UDP 41641 In')
+foreach ($n in $names) {
+  Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+}
+New-NetFirewallRule -DisplayName 'Nexus Tailscale tailscaled In' -Direction Inbound -Program $exe -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'Nexus Tailscale tailscaled Out' -Direction Outbound -Program $exe -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'Nexus Tailscale UDP 41641 In' -Direction Inbound -Protocol UDP -LocalPort 41641 -Action Allow -Profile Any | Out-Null
+"#;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd.env("NEXUS_TS_EXE", &exe_str);
+    hide_console_window(&mut cmd);
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let _ = fs::write(&marker, exe_str);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_windows_firewall_rules(_tailscaled: &Path) {}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn first_error_line(log: &str) -> String {
+    for line in log.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let low = l.to_lowercase();
+        if low.contains("error")
+            || low.contains("fatal")
+            || low.contains("failed")
+            || low.contains("gave up")
+            || low.contains("giving up")
+        {
+            return truncate_chars(l, 220);
+        }
+    }
+    truncate_chars(log.trim(), 220)
+}
+
+fn friendly_daemon_error(log: &str) -> String {
+    let low = log.to_lowercase();
+    if low.contains("stub device creation")
+        || low.contains("0x800700b7")
+        || low.contains("cannot create a file when that file already exists")
+        || low.contains("文件已存在")
+    {
+        "检测到残留的 Tailscale 虚拟网卡且无法自动移除。请重启电脑后重试，或到「设备管理器 → 网络适配器」卸载 Tailscale 后重试。".to_string()
+    } else if low.contains("requires wintun.dll") {
+        "缺少 wintun.dll：请将压缩包完整解压，并确保 wintun.dll 与 tailscaled.exe 位于同一目录。".to_string()
+    } else if low.contains("access is denied")
+        || low.contains("拒绝访问")
+        || low.contains("requires administrator")
+    {
+        "tailscaled 需要管理员权限：请在 UAC 弹窗中点击「是」，或右键「以管理员身份运行」。".to_string()
+    } else if low.contains("safesocket.listen") {
+        format!("tailscaled 无法监听本地通信管道：{}", first_error_line(log))
+    } else if low.contains("error")
+        || low.contains("fatal")
+        || low.contains("failed")
+        || low.contains("wintun")
+    {
+        format!(
+            "tailscaled 启动失败：{}\n日志：%LOCALAPPDATA%\\NexusTailscale\\tailscaled.log",
+            first_error_line(log)
+        )
+    } else {
+        "tailscaled 启动超时。请确认已以管理员身份运行，且 tailscale.exe、tailscaled.exe、wintun.dll 在同一目录。".to_string()
+    }
+}
+
 fn ensure_daemon(data: &Path) -> Result<(), String> {
     if daemon_running() {
         return Ok(());
@@ -227,6 +352,15 @@ fn ensure_daemon(data: &Path) -> Result<(), String> {
         }
     }
     let logpath = data.join("tailscaled.log");
+    let _ = fs::write(&logpath, b"");
+    #[cfg(windows)]
+    {
+        // Kill leftover tailscaled processes from this bundle and remove stale
+        // Tailscale/Wintun adapters before starting a new daemon. This recovers
+        // from the common "stub device creation: file already exists" error.
+        cleanup_stale_windows_tailscale(&tailscaled);
+        ensure_windows_firewall_rules(&tailscaled);
+    }
     let mut cmd = Command::new(&tailscaled);
     cmd.arg(format!("--socket={}", socket_arg()))
         .arg(format!("--statedir={}", data.join("state").display()))
@@ -254,23 +388,103 @@ fn ensure_daemon(data: &Path) -> Result<(), String> {
         cmd.stderr(Stdio::null());
     }
     hide_console_window(&mut cmd);
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("无法启动 {}（请以管理员/root 身份运行）: {e}", tailscaled.display()))?;
 
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(15) {
+    while start.elapsed() < Duration::from_secs(12) {
         if daemon_running() {
             return Ok(());
         }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(500));
     }
-    let tail = read_log_tail(&logpath, 1200);
-    if tail.is_empty() {
-        Err("tailscaled 启动超时，请确认以管理员/root 身份运行，且目录中同时包含 tailscale、tailscaled（Windows 还需 wintun.dll）".to_string())
-    } else {
-        Err(format!(
-            "tailscaled 启动超时，请确认以管理员/root 身份运行。最近日志：\n{tail}"
-        ))
+    let _ = child.kill();
+    let _ = child.wait();
+    #[cfg(windows)]
+    cleanup_stale_windows_tailscale(&tailscaled);
+    let tail = read_log_tail(&logpath, 4000);
+    Err(friendly_daemon_error(&tail))
+}
+
+fn do_connect(
+    server_url: String,
+    auth_key: String,
+    hostname: String,
+    tags: String,
+    accept_routes: bool,
+    accept_dns: bool,
+) -> Result<String, String> {
+    let dir = data_dir();
+    let mut daemon_result = ensure_daemon(&dir);
+    #[cfg(windows)]
+    {
+        let retry = match &daemon_result {
+            Err(e) => e.contains("残留") || e.contains("超时"),
+            Ok(()) => false,
+        };
+        if retry {
+            daemon_result = ensure_daemon(&dir);
+        }
+    }
+    daemon_result?;
+    let mut args = vec![
+        "up".to_string(),
+        format!("--login-server={}", server_url.trim()),
+    ];
+    if !auth_key.trim().is_empty() {
+        args.push(format!("--auth-key={}", auth_key.trim()));
+    }
+    if !hostname.trim().is_empty() {
+        args.push(format!("--hostname={}", hostname.trim()));
+    }
+    args.push(format!("--accept-routes={accept_routes}"));
+    args.push(format!("--accept-dns={accept_dns}"));
+    if !tags.trim().is_empty() {
+        args.push(format!("--advertise-tags={}", tags.trim()));
+    }
+    let clean_error = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "连接失败".to_string()
+        } else {
+            truncate_chars(trimmed, 500)
+        }
+    };
+    match run_tailscale(&args) {
+        Ok(out) if out.status.success() => {
+            std::thread::sleep(Duration::from_millis(800));
+            Ok("连接请求已发送，正在等待 Headscale 确认…".to_string())
+        }
+        Ok(out) => {
+            let err = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if err.contains("force-reauth") || err.contains("without --force-reauth") {
+                let mut retry = args.clone();
+                retry.push("--force-reauth".to_string());
+                match run_tailscale(&retry) {
+                    Ok(out2) if out2.status.success() => {
+                        std::thread::sleep(Duration::from_millis(800));
+                        Ok("已强制重新认证并连接".to_string())
+                    }
+                    Ok(out2) => Err(clean_error(&format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out2.stdout),
+                        String::from_utf8_lossy(&out2.stderr)
+                    ))),
+                    Err(e) => Err(e),
+                }
+            } else {
+                Err(clean_error(&err))
+            }
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -286,6 +500,7 @@ struct NexusApp {
     connected: bool,
     busy: bool,
     elevated: bool,
+    connect_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl NexusApp {
@@ -307,6 +522,7 @@ impl NexusApp {
             connected: false,
             busy: false,
             elevated,
+            connect_rx: None,
         };
         if elevated {
             app.refresh_status();
@@ -375,11 +591,18 @@ impl NexusApp {
                     if msg.contains("failed to connect") || msg.contains("dial") || msg.contains("Cannot connect") {
                         self.connected = false;
                         self.status = "未启动".to_string();
-                        let log_tail = read_log_tail(&daemon_log_path(), 800);
-                        self.detail = if log_tail.is_empty() {
+                        let log_tail = read_log_tail(&daemon_log_path(), 4000);
+                        let low = log_tail.to_lowercase();
+                        self.detail = if log_tail.is_empty()
+                            || (!low.contains("error")
+                                && !low.contains("fatal")
+                                && !low.contains("failed")
+                                && !low.contains("wintun")
+                                && !low.contains("rejected"))
+                        {
                             "tailscaled 尚未启动；点击「连接」将由客户端自动启动".to_string()
                         } else {
-                            format!("tailscaled 尚未启动；点击「连接」将由客户端自动启动\n最近日志：\n{log_tail}")
+                            friendly_daemon_error(&log_tail)
                         };
                     } else {
                         self.connected = false;
@@ -429,6 +652,9 @@ impl NexusApp {
     }
 
     fn connect(&mut self) {
+        if self.busy {
+            return;
+        }
         if !self.elevated {
             self.status = "需要管理员权限".to_string();
             self.detail = "Tailscale TUN 需要管理员权限：请关闭本程序后右键「以管理员身份运行」，或在 UAC 弹窗中允许提权".to_string();
@@ -442,67 +668,25 @@ impl NexusApp {
             self.detail = "请先粘贴接入密钥（可在云端互联「添加设备」中复制）".to_string();
             return;
         }
-        self.busy = true;
-        let dir = data_dir();
         if let Err(e) = self.save_config() {
             self.detail = e;
-            self.busy = false;
             return;
         }
-        if let Err(e) = ensure_daemon(&dir) {
-            self.detail = e;
-            self.busy = false;
-            return;
-        }
-        let mut args = vec!["up".to_string(), format!("--login-server={}", self.server_url.trim())];
-        if !self.auth_key.trim().is_empty() {
-            args.push(format!("--auth-key={}", self.auth_key.trim()));
-        }
-        if !self.hostname.trim().is_empty() {
-            args.push(format!("--hostname={}", self.hostname.trim()));
-        }
-        args.push(format!("--accept-routes={}", self.accept_routes));
-        args.push(format!("--accept-dns={}", self.accept_dns));
-        if !self.tags.trim().is_empty() {
-            args.push(format!("--advertise-tags={}", self.tags.trim()));
-        }
-        match run_tailscale(&args) {
-            Ok(out) if out.status.success() => {
-                self.status = "已发起连接".to_string();
-                self.detail = "连接请求已发送，正在等待 Headscale 确认…".to_string();
-            }
-            Ok(out) => {
-                let err = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                if err.contains("force-reauth") || err.contains("without --force-reauth") {
-                    let mut retry = args.clone();
-                    retry.push("--force-reauth".to_string());
-                    match run_tailscale(&retry) {
-                        Ok(out2) if out2.status.success() => {
-                            self.status = "已发起连接".to_string();
-                            self.detail = "已强制重新认证并连接".to_string();
-                        }
-                        Ok(out2) => {
-                            self.detail = format!(
-                                "{}{}",
-                                String::from_utf8_lossy(&out2.stdout),
-                                String::from_utf8_lossy(&out2.stderr)
-                            );
-                        }
-                        Err(e) => self.detail = e,
-                    }
-                } else {
-                    self.detail = if err.trim().is_empty() { "连接失败".to_string() } else { err.trim().to_string() };
-                }
-            }
-            Err(e) => self.detail = e,
-        }
-        std::thread::sleep(Duration::from_millis(800));
-        self.busy = false;
-        self.refresh_status();
+        self.busy = true;
+        self.status = "连接中…".to_string();
+        self.detail = "正在清理旧网络环境、启动 tailscaled 并连接 Headscale，请稍候…".to_string();
+        let (tx, rx) = mpsc::channel();
+        self.connect_rx = Some(rx);
+        let server_url = self.server_url.trim().to_string();
+        let auth_key = self.auth_key.trim().to_string();
+        let hostname = self.hostname.trim().to_string();
+        let tags = self.tags.trim().to_string();
+        let accept_routes = self.accept_routes;
+        let accept_dns = self.accept_dns;
+        std::thread::spawn(move || {
+            let res = do_connect(server_url, auth_key, hostname, tags, accept_routes, accept_dns);
+            let _ = tx.send(res);
+        });
     }
 
     fn disconnect(&mut self) {
@@ -528,6 +712,36 @@ impl NexusApp {
 
 impl eframe::App for NexusApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.busy {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.connect_rx.is_some() {
+            let mut done: Option<Result<String, String>> = None;
+            if let Some(rx) = &self.connect_rx {
+                match rx.try_recv() {
+                    Ok(res) => done = Some(res),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        done = Some(Err("连接线程异常退出，请重试".to_string()))
+                    }
+                }
+            }
+            if let Some(res) = done {
+                self.connect_rx = None;
+                self.busy = false;
+                match res {
+                    Ok(msg) => {
+                        self.status = "已发起连接".to_string();
+                        self.detail = msg;
+                        self.refresh_status();
+                    }
+                    Err(e) => {
+                        self.status = "未连接".to_string();
+                        self.detail = e;
+                    }
+                }
+            }
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -575,7 +789,8 @@ impl eframe::App for NexusApp {
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy, egui::Button::new("连接")).clicked() {
+                let connect_label = if self.busy { "连接中…" } else { "连接" };
+                if ui.add_enabled(!self.busy, egui::Button::new(connect_label)).clicked() {
                     self.connect();
                 }
                 if ui.add_enabled(!self.busy, egui::Button::new("断开")).clicked() {
@@ -584,10 +799,18 @@ impl eframe::App for NexusApp {
                 if ui.add_enabled(!self.busy, egui::Button::new("刷新状态")).clicked() {
                     self.refresh_status();
                 }
+                if self.busy {
+                    ui.spinner();
+                }
             });
             ui.add_space(12.0);
             ui.separator();
-            ui.label(format!("当前状态：{}", self.status));
+            ui.horizontal(|ui| {
+                ui.label(format!("当前状态：{}", self.status));
+                if self.busy {
+                    ui.spinner();
+                }
+            });
             ui.add(egui::Label::new(self.detail.clone()).wrap());
             ui.add_space(8.0);
             ui.label("使用提示：");
