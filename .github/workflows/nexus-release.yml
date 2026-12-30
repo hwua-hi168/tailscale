@@ -35,6 +35,16 @@ jobs:
             runner: ubuntu-24.04-arm
             ext: ""
             archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            runner: macos-15-intel
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            runner: macos-15-intel
+            ext: ""
+            archive: tar.gz
           - goos: windows
             goarch: amd64
             runner: windows-latest
@@ -58,10 +68,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path nexus-gui/Cargo.toml
           mkdir -p dist/pkg
-          ls -lh "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}"
-          cp "nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}" dist/pkg/
+          if [ "${{ matrix.goos }}" = "darwin" ] && [ "${{ matrix.goarch }}" = "arm64" ]; then
+            rustup target add aarch64-apple-darwin
+            cargo build --release --manifest-path nexus-gui/Cargo.toml --target aarch64-apple-darwin
+            out="nexus-gui/target/aarch64-apple-darwin/release/nexus-tailscale-gui"
+          else
+            cargo build --release --manifest-path nexus-gui/Cargo.toml
+            out="nexus-gui/target/release/nexus-tailscale-gui${{ matrix.ext }}"
+          fi
+          ls -lh "$out"
+          cp "$out" dist/pkg/
       - name: Build binaries
         shell: bash
         env:
@@ -179,14 +196,6 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Fetch macOS assets from previous release (macOS runner capacity fallback)
-        run: |
-          set -euo pipefail
-          cd dist
-          for a in nexus-tailscale-darwin-amd64.tar.gz nexus-tailscale-darwin-arm64.tar.gz; do
-            curl -fsSL --retry 3 -o "$a" "https://github.com/hwua-hi168/tailscale/releases/download/v1.107.0-nexus.15/$a"
-          done
-          ls -lh nexus-tailscale-darwin-*
       - name: Checksums
         run: |
           set -euo pipefail
